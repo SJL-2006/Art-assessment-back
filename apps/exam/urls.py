@@ -153,7 +153,18 @@ urlpatterns = [
         score_views.TeacherAnswerSheetScoreView.as_view(),
         name="teacher_answer_sheet_score",
     ),
-    # 教师视角：课外材料审核
+    # 教师视角：课外材料审核（按教师任教学科隔离）
+    path(
+        "extracurricular/review/",
+        score_views.ExtracurricularReviewListView.as_view(),
+        name="extracurricular_review_list",
+    ),
+    path(
+        "extracurricular/<int:pk>/review/",
+        score_views.ExtracurricularReviewItemView.as_view(),
+        name="extracurricular_review",
+    ),
+    # 教师视角：课外材料审核（旧版接口，保留兼容）
     path(
         "teacher/extracurricular/",
         score_views.TeacherExtracurricularListView.as_view(),

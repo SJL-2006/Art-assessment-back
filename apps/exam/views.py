@@ -47,6 +47,8 @@ PAPER_ROLES = (
     User.ROLE_CITY,
     User.ROLE_PROVINCE,
 )
+# 组卷 / 写题权限：题库管理员可管理试卷与题目（不参与发布）
+PAPER_EDIT_ROLES = PAPER_ROLES + (User.ROLE_QB_ADMIN,)
 
 SUBJECT_TO_COURSE_NAME = {
     Paper.SUBJECT_MUSIC: "音乐",
@@ -85,7 +87,7 @@ def _apply_paper_scope(user, qs):
     除按管辖范围过滤外，始终保留本人创建的试卷，
     避免区县/市州管理员（没有 school）看不到自己刚创建的试卷。
     """
-    if user.is_superuser or user.role == User.ROLE_PROVINCE:
+    if user.is_superuser or user.role in (User.ROLE_PROVINCE, User.ROLE_QB_ADMIN):
         return qs
     if user.role == User.ROLE_CITY:
         region_ids = services.visible_region_ids(user)
@@ -111,7 +113,7 @@ class PaperViewSet(BaseViewSet):
     """试卷 CRUD，含自动组卷与暂存。"""
     queryset = Paper.objects.all()
     serializer_class = PaperSerializer
-    permission_classes = [has_role(*PAPER_ROLES)]
+    permission_classes = [has_role(*PAPER_EDIT_ROLES)]
     search_fields = ["title"]
     ordering_fields = ["id"]
 
@@ -429,7 +431,7 @@ class PaperQuestionViewSet(BaseViewSet):
     """试卷试题关联。"""
     queryset = PaperQuestion.objects.all()
     serializer_class = PaperQuestionSerializer
-    permission_classes = [has_role(*PAPER_ROLES)]
+    permission_classes = [has_role(*PAPER_EDIT_ROLES)]
 
 
 class PaperPublishViewSet(BaseViewSet):
