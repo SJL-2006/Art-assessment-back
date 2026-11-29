@@ -417,33 +417,122 @@ class ClassRoomViewSet(BaseViewSet):
         if not student_ids and not student_nos and not usernames:
             raise ApiException("student_ids、student_nos、usernames 至少传一个")
 
-        users = User.objects.filter(
-            Q(id__in=student_ids) | Q(student_no__in=student_nos) | Q(username__in=usernames),
-            is_active=True,
-        ).distinct()
+        # 三选一：确定本次查找字段，并对提交值做 去空 + 去重 + 保序
+        if student_nos:
+            lookup_field = "student_no"
+            submitted = list(dict.fromkeys(
+                str(n).strip() for n in student_nos if str(n).strip()
+            ))
+        elif usernames:
+            lookup_field = "username"
+            submitted = list(dict.fromkeys(
+                str(u).strip() for u in usernames if str(u).strip()
+            ))
+        else:
+            lookup_field = "id"
+            submitted = list(dict.fromkeys(int(i) for i in student_ids))
+
+        # 批量查出匹配的活跃用户，建成 {查找键: user}，避免循环内 N+1
+        if lookup_field == "id":
+            user_map = {u.id: u for u in User.objects.filter(id__in=submitted, is_active=True)}
+        elif lookup_field == "student_no":
+            user_map = {
+                u.student_no: u
+                for u in User.objects.filter(student_no__in=submitted, is_active=True)
+                if u.student_no
+            }
+        else:  # username
+            user_map = {
+                u.username: u
+                for u in User.objects.filter(username__in=submitted, is_active=True)
+            }
+
+        # 预取该班级现有的学生关系（含已软删；unique_together 保证每班每生一条）
+        membership = {}
+        if user_map:
+            for cs in ClassStudent.objects.filter(
+                klass=klass, student_id__in=[u.id for u in user_map.values()],
+            ):
+                membership[cs.student_id] = cs
+
         created = 0
         skipped = 0
-        for user in users:
+        not_found = []
+        results = []
+
+        for key in submitted:
+            user = user_map.get(key)
+            if user is None:
+                # 查不到（含账号已停用）：原样回填提交值，name 置空
+                not_found.append(str(key))
+                results.append({
+                    "student_no": str(key),
+                    "name": "",
+                    "status": "not_found",
+                    "reason": "学籍号不存在",
+                })
+                continue
+
+            # student_no：优先用户实际学籍号，取不到回填提交值
+            sno = user.student_no or str(key)
+            name = user.real_name or ""
+
             if user.role != User.ROLE_STUDENT:
                 skipped += 1
+                results.append({
+                    "student_no": sno,
+                    "name": name,
+                    "status": "not_student",
+                    "reason": "非学生账号",
+                })
                 continue
-            cs = ClassStudent.objects.filter(klass=klass, student=user).first()
+
+            cs = membership.get(user.id)
             if cs is None:
+                # 无关系 → 新建
                 ClassStudent.objects.create(klass=klass, student=user, status=APPROVED)
                 created += 1
+                results.append({
+                    "student_no": sno,
+                    "name": name,
+                    "status": "added",
+                    "reason": "",
+                })
             elif cs.is_deleted:
-                # 复活已软删除的关系（例如退出后又重新导入），避免命中 unique_together
+                # 关系已软删 → 复活，避免命中 unique_together
                 cs.is_deleted = False
                 cs.deleted_at = None
                 cs.status = APPROVED
                 cs.save(update_fields=["is_deleted", "deleted_at", "status", "updated_at"])
                 created += 1
+                results.append({
+                    "student_no": sno,
+                    "name": name,
+                    "status": "added",
+                    "reason": "",
+                })
             else:
+                # 已在本班（未软删）→ 跳过
                 skipped += 1
+                results.append({
+                    "student_no": sno,
+                    "name": name,
+                    "status": "already_in_class",
+                    "reason": "已在本班",
+                })
 
+        total = len(results)
         return ApiResponse(
-            {"created": created, "skipped": skipped, "total": users.count()},
-            message=f"导入完成：成功 {created} 人，跳过 {skipped} 人",
+            {
+                "created": created,
+                "skipped": skipped,
+                "total": total,
+                "not_found": not_found,
+                "results": results,
+            },
+            message=(
+                f"导入完成：成功 {created} 人，跳过 {skipped} 人，不存在 {len(not_found)} 人"
+            ),
         )
 
 
