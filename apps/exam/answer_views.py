@@ -310,6 +310,13 @@ class AnswerSheetViewSet(BaseViewSet):
         services.ensure_sheet_editable(sheet)
         services.submit_sheet(sheet)
 
+        # 补录答题钩子：若该答卷关联 backfill，自动流转状态 + 写入判分
+        try:
+            from apps.exam.backfill_views import _on_student_submit_sheet
+            _on_student_submit_sheet(sheet, {"total": float(sheet.total_score or 0)})
+        except Exception:
+            pass  # 不阻断正常提交
+
         answers = sheet.answers.all()
         correct = answers.filter(is_correct=True).count()
         wrong = answers.filter(is_correct=False).count()

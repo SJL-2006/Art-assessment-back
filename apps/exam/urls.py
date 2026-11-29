@@ -94,6 +94,7 @@ urlpatterns = [
     ),
     # 测评补录台账（B01-B12）
     path("backfills/", backfill_views.BackfillListCreateView.as_view(), name="backfill_list"),
+    path("backfills/launch-exam/", backfill_views.BackfillLaunchExamView.as_view(), name="backfill_launch_exam"),
     path("backfills/stats/", backfill_views.BackfillStatsView.as_view(), name="backfill_stats"),
     path("backfills/options/", backfill_views.BackfillOptionsView.as_view(), name="backfill_options"),
     path("backfills/export/", backfill_views.BackfillExportView.as_view(), name="backfill_export"),

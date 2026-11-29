@@ -139,6 +139,7 @@ class AnswerSheet(BaseModel):
     submitted_at = models.DateTimeField("提交时间", null=True, blank=True)
     is_submitted = models.BooleanField("是否已提交", default=False)
     total_score = models.DecimalField("得分", max_digits=6, decimal_places=2, default=0)
+    source = models.CharField("来源", max_length=16, blank=True, default="student")
 
     class Meta:
         db_table = "exam_answer_sheet"
@@ -329,19 +330,32 @@ class StudentCertificate(BaseModel):
 class BackfillRequest(BaseModel):
     """测评补录申请 / 记录台账。"""
 
+    STATUS_AWAITING_EXAM = "awaiting_exam"
+    STATUS_AWAITING_TEACHER_VERIFY = "awaiting_teacher_verify"
+    STATUS_SCHOOL_APPROVE = "school_approve"
+    STATUS_DISTRICT_APPROVE = "district_approve"
+    STATUS_CITY_APPROVE = "city_approve"
     STATUS_PENDING = "pending"
     STATUS_VERIFIED = "verified"
     STATUS_APPROVED = "approved"
     STATUS_REJECTED = "rejected"
     STATUS_CANCELLED = "cancelled"
+    STATUS_EXPIRED = "expired"
     STATUS_CHOICES = [
-        (STATUS_PENDING, "待教师核实"),
-        (STATUS_VERIFIED, "待学校入账"),
+        (STATUS_AWAITING_EXAM, "待答题"),
+        (STATUS_AWAITING_TEACHER_VERIFY, "待教师核实"),
+        (STATUS_SCHOOL_APPROVE, "学校审核中"),
+        (STATUS_DISTRICT_APPROVE, "区县审核中"),
+        (STATUS_CITY_APPROVE, "市州审核中"),
+        (STATUS_PENDING, "待教师核实(旧)"),
+        (STATUS_VERIFIED, "待学校入账(旧)"),
         (STATUS_APPROVED, "已入账"),
         (STATUS_REJECTED, "已驳回"),
         (STATUS_CANCELLED, "已撤回"),
+        (STATUS_EXPIRED, "答题已过期"),
     ]
 
+    SOURCE_BACKFILL_EXAM = "backfill"
     SOURCE_STUDENT = "student"
     SOURCE_TEACHER = "teacher"
     SOURCE_SCHOOL = "school"
@@ -349,6 +363,7 @@ class BackfillRequest(BaseModel):
     SOURCE_CITY = "city"
     SOURCE_PROVINCE = "province"
     SOURCE_CHOICES = [
+        (SOURCE_BACKFILL_EXAM, "补录答题"),
         (SOURCE_STUDENT, "学生申请"),
         (SOURCE_TEACHER, "教师补录"),
         (SOURCE_SCHOOL, "学校补录"),
@@ -359,9 +374,18 @@ class BackfillRequest(BaseModel):
 
     code = models.CharField("补录编号", max_length=32, unique=True)
     status = models.CharField(
-        "状态", max_length=16, choices=STATUS_CHOICES, default=STATUS_PENDING,
+        "状态", max_length=24, choices=STATUS_CHOICES, default=STATUS_PENDING,
     )
     source_role = models.CharField("来源角色", max_length=16, choices=SOURCE_CHOICES)
+    paper = models.ForeignKey(
+        Paper, on_delete=models.SET_NULL, null=True, blank=True,
+        related_name="backfill_requests", verbose_name="关联试卷",
+    )
+    sheet = models.ForeignKey(
+        "AnswerSheet", on_delete=models.SET_NULL, null=True, blank=True,
+        related_name="backfill_request", verbose_name="关联答卷(补录答题用)",
+    )
+    expires_at = models.DateTimeField("答题过期时间", null=True, blank=True)
     student = models.ForeignKey(
         "users.User", on_delete=models.CASCADE,
         related_name="backfill_requests", verbose_name="学生",
