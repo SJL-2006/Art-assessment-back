@@ -1,4 +1,6 @@
 """操作日志中间件：记录非只读请求。"""
+import ipaddress
+
 from django.conf import settings
 
 
@@ -10,6 +12,7 @@ class OperationLogMiddleware:
         "auth": "登录认证",
         "org": "组织",
         "classroom": "班级",
+        "main": "首页",
         "common": "系统",
     }
 
@@ -54,6 +57,25 @@ class OperationLogMiddleware:
         user_model = get_user_model()
         return user_model.objects.filter(pk=user_id, is_active=True).first()
 
+    @staticmethod
+    def _client_ip(request):
+        """取真实客户端 IP：Nginx 代理后 REMOTE_ADDR 恒为 127.0.0.1。"""
+        forwarded = request.META.get("HTTP_X_FORWARDED_FOR", "")
+        candidates = []
+        if forwarded:
+            candidates.append(forwarded.split(",")[0].strip())
+        candidates.append(request.META.get("HTTP_X_REAL_IP", ""))
+        candidates.append(request.META.get("REMOTE_ADDR", ""))
+        for value in candidates:
+            if not value:
+                continue
+            try:
+                ipaddress.ip_address(value)
+                return value
+            except ValueError:
+                continue
+        return None
+
     def _log(self, request):
         if not getattr(settings, "OPERATION_LOG_ENABLED", False):
             return
@@ -70,7 +92,7 @@ class OperationLogMiddleware:
                 module=self._module(request.path),
                 method=request.method,
                 path=request.path,
-                ip=request.META.get("REMOTE_ADDR"),
+                ip=self._client_ip(request),
             )
         except Exception:  # 日志失败不影响主流程
             pass
