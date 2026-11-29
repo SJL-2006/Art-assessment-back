@@ -211,11 +211,21 @@ class ExtracurricularUpload(BaseModel):
         (STATUS_REJECTED, "已驳回"),
     ]
 
+    SUBJECT_ART = "art"
+    SUBJECT_MUSIC = "music"
+    SUBJECT_CHOICES = [
+        (SUBJECT_ART, "美术"),
+        (SUBJECT_MUSIC, "音乐"),
+    ]
+
     student = models.ForeignKey(
         "users.User", on_delete=models.CASCADE,
         related_name="extracurricular_uploads", verbose_name="学生",
     )
     title = models.CharField("标题", max_length=128)
+    subject = models.CharField(
+        "学科", max_length=16, choices=SUBJECT_CHOICES, blank=True, default="",
+    )
     image = models.FileField("图片", upload_to="extracurricular/%Y/%m/")
     description = models.TextField("说明", blank=True)
     status = models.CharField(
@@ -223,7 +233,12 @@ class ExtracurricularUpload(BaseModel):
         default=STATUS_PENDING,
     )
     reviewed_at = models.DateTimeField("审核时间", null=True, blank=True)
+    reviewed_by = models.ForeignKey(
+        "users.User", on_delete=models.SET_NULL, null=True, blank=True,
+        related_name="reviewed_extracurricular", verbose_name="审核教师",
+    )
     review_note = models.CharField("审核备注", max_length=255, blank=True)
+    reject_reason = models.CharField("驳回理由", max_length=200, blank=True, default="")
 
     class Meta:
         db_table = "exam_extracurricular_upload"

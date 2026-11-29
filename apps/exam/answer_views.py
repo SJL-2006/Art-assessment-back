@@ -73,11 +73,28 @@ class MyAssessmentViewSet(viewsets.GenericViewSet):
         page = self.paginate_queryset(items)
         return self.get_paginated_response(page)
 
+    def _resolve_publish(self, user, publish_id):
+        """取发布记录与本人答卷。
+
+        正常情况按“可作答范围”校验；历史发布（已结束/已撤回）只要本人有答卷，
+        仍允许查看详情与报告，避免历史记录 404。
+        """
+        publish = (
+            PaperPublish.objects.filter(pk=publish_id, paper__is_deleted=False)
+            .select_related("paper")
+            .first()
+        )
+        if publish is not None:
+            sheet = services.sheet_of(user, publish)
+            if sheet is not None:
+                return publish, sheet
+        publish = services.get_available_publish(user, publish_id)
+        return publish, services.sheet_of(user, publish)
+
     def retrieve(self, request, pk=None):
         """试卷详情：题目 + 音频/图片资源；已提交才返回答案与解析。"""
-        publish = services.get_available_publish(request.user, pk)
+        publish, sheet = self._resolve_publish(request.user, pk)
         paper = publish.paper
-        sheet = services.sheet_of(request.user, publish)
         submitted = bool(sheet and sheet.is_submitted)
 
         links = paper.paper_questions.select_related("question").prefetch_related("question__resources")
@@ -146,8 +163,7 @@ class MyAssessmentViewSet(viewsets.GenericViewSet):
     @action(detail=True, methods=["get"])
     def report(self, request, pk=None):
         """测评统计分析报告：得分、正确率、逐题明细、班级平均分。"""
-        publish = services.get_available_publish(request.user, pk)
-        sheet = services.sheet_of(request.user, publish)
+        publish, sheet = self._resolve_publish(request.user, pk)
         if sheet is None:
             raise ApiException("尚未开始作答", ErrorCode.NOT_FOUND, 404)
         # 超时未提交：服务端自动提交后再出报告

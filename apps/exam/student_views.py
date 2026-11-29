@@ -183,6 +183,39 @@ class ExtracurricularViewSet(viewsets.GenericViewSet):
     permission_classes = [has_role(User.ROLE_STUDENT)]
     serializer_class = ExtracurricularUploadSerializer
 
+    @staticmethod
+    def _row(request, item):
+        return {
+            "id": item.id,
+            "title": item.title,
+            "description": item.description,
+            "image": request.build_absolute_uri(item.image.url) if item.image else "",
+            "subject": item.subject or "",
+            "subject_display": dict(ExtracurricularUpload.SUBJECT_CHOICES).get(item.subject, ""),
+            "status": item.status,
+            "status_display": dict(ExtracurricularUpload.STATUS_CHOICES).get(item.status, item.status),
+            "review_note": item.review_note,
+            "reject_reason": item.reject_reason,
+            "reviewed_at": item.reviewed_at,
+            "created_at": item.created_at,
+        }
+
+    def list(self, request):
+        """GET /api/exam/extracurricular/ 学生本人的课外学习记录。"""
+        qs = ExtracurricularUpload.objects.filter(
+            student=request.user, is_deleted=False,
+        ).order_by("-created_at")
+
+        subject = (request.query_params.get("subject") or "").strip()
+        if subject in dict(ExtracurricularUpload.SUBJECT_CHOICES):
+            qs = qs.filter(subject=subject)
+        status = (request.query_params.get("status") or "").strip()
+        if status in dict(ExtracurricularUpload.STATUS_CHOICES):
+            qs = qs.filter(status=status)
+
+        rows = [self._row(request, item) for item in qs[:200]]
+        return ApiResponse(data={"list": rows, "total": len(rows)})
+
     def create(self, request):
         """POST /api/exam/extracurricular/ 上传课外学习图片（multipart）。"""
         image = request.FILES.get("image")
@@ -193,10 +226,17 @@ class ExtracurricularViewSet(viewsets.GenericViewSet):
             raise ApiException("仅支持图片文件", ErrorCode.INVALID_PARAM, 400)
         if image.size > 5 * 1024 * 1024:
             raise ApiException("图片不能超过 5MB", ErrorCode.INVALID_PARAM, 400)
+
+        # 学科必填，且只允许 art / music
+        subject = str(request.data.get("subject") or "").strip().lower()
+        if subject not in dict(ExtracurricularUpload.SUBJECT_CHOICES):
+            raise ApiException("请选择学科（art 美术 / music 音乐）", ErrorCode.INVALID_PARAM, 400)
+
         title = request.data.get("title") or "课外学习成果"
         record = ExtracurricularUpload.objects.create(
             student=request.user,
             title=title[:128],
+            subject=subject,
             image=image,
             description=request.data.get("description", ""),
         )
@@ -204,6 +244,8 @@ class ExtracurricularViewSet(viewsets.GenericViewSet):
             data={
                 "id": record.id,
                 "title": record.title,
+                "subject": record.subject,
+                "status": record.status,
                 "image": request.build_absolute_uri(record.image.url) if record.image else "",
                 "description": record.description,
                 "created_at": record.created_at,
