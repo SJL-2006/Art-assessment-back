@@ -408,7 +408,12 @@ def _apply_filters(qs, request):
 # B01 / B04  列表与提交申请
 # --------------------------------------------------------------------------
 class BackfillListCreateView(APIView):
-    """GET /api/exam/backfills/ 列表；POST /api/exam/backfills/ 学生提交申请。"""
+    """GET /api/exam/backfills/ 列表；POST /api/exam/backfills/ 提交补录申请。
+
+    创建权限（文档 P0-1）：
+      学生  → 只能为本人提交（无需 student_id）
+      老师/学校/区县/市州/省 → 必须传 student_id，且学生需在当前账号数据范围内
+    """
 
     def get(self, request):
         user = request.user
@@ -432,19 +437,41 @@ class BackfillListCreateView(APIView):
 
     def post(self, request):
         user = request.user
-        _ensure_role(user, {User.ROLE_STUDENT})
+        _ensure_role(user, READ_ROLES)
 
         data = request.data
+
+        # 目标学生：学生本人，或管理员/老师代学生发起
+        if user.role == User.ROLE_STUDENT:
+            student = user
+            source_role = BackfillRequest.SOURCE_STUDENT
+        else:
+            student_id = str(data.get("student_id") or "").strip()
+            if not student_id.isdigit():
+                raise ApiException("请选择学生", "invalid_params", 400)
+            student = User.objects.filter(
+                id=int(student_id), role=User.ROLE_STUDENT, is_active=True,
+            ).first()
+            if student is None:
+                raise ApiException("学生不存在", "not_found", 404)
+            if user.role == User.ROLE_TEACHER:
+                if student.id not in set(_teacher_student_ids(user)):
+                    raise ApiException("该学生不在您的教学范围内", "forbidden_scope", 403)
+            elif not (user.is_superuser or user.role == User.ROLE_PROVINCE):
+                if not services.scoped_students(user).filter(id=student.id).exists():
+                    raise ApiException("该学生不在您的数据范围内", "forbidden_scope", 403)
+            source_role = user.role if user.role in SOURCE_LABELS else BackfillRequest.SOURCE_PROVINCE
+
         subject = _validate_subject(data.get("subject"))
         paper_name = _required_text(data, "paper_name", "请填写测评名称", 128)
         exam_date = _parse_date(data.get("exam_date"))
         reason = _required_text(data, "reason", "请填写补录原因", 64)
         detail = str(data.get("detail") or "").strip()
         klass_id = data.get("klass_id")
-        klass = _resolve_klass(user, int(klass_id) if str(klass_id or "").isdigit() else None)
+        klass = _resolve_klass(student, int(klass_id) if str(klass_id or "").isdigit() else None)
 
         duplicate = BackfillRequest.objects.filter(
-            student=user,
+            student=student,
             paper_name=paper_name,
             exam_date=exam_date,
             is_deleted=False,
@@ -458,10 +485,10 @@ class BackfillListCreateView(APIView):
             record = BackfillRequest.objects.create(
                 code=_next_code(),
                 status=BackfillRequest.STATUS_PENDING,
-                source_role=BackfillRequest.SOURCE_STUDENT,
-                student=user,
-                student_no=(user.student_no or "")[:32],
-                school=user.school,
+                source_role=source_role,
+                student=student,
+                student_no=(student.student_no or "")[:32],
+                school=student.school or (user.school if user.role == User.ROLE_SCHOOL else None),
                 klass=klass,
                 subject=subject,
                 paper_name=paper_name,
@@ -470,7 +497,12 @@ class BackfillListCreateView(APIView):
                 detail=detail,
                 created_by=user,
             )
-            _add_event(record, "提交补录申请", user, detail)
+            _add_event(
+                record,
+                "学生提交补录申请" if user.role == User.ROLE_STUDENT else "管理员提交补录申请",
+                user,
+                detail,
+            )
 
         record = BackfillRequest.objects.select_related("student", "school", "klass").get(pk=record.pk)
         return ApiResponse(data=_serialize(record), message="提交成功", status=201)
@@ -829,22 +861,35 @@ class BackfillRejectView(APIView):
 # B09  学生撤回
 # --------------------------------------------------------------------------
 class BackfillWithdrawView(APIView):
-    """POST /api/exam/backfills/{id}/withdraw/"""
+    """POST /api/exam/backfills/{id}/withdraw/ — 发起人撤回。
+
+    学生只能撤回本人的申请；管理员/老师只能撤回自己发起的记录。
+    仅在尚未进入审核链（pending / awaiting_exam）时可撤回。
+    """
 
     def post(self, request, pk):
         user = request.user
-        _ensure_role(user, {User.ROLE_STUDENT})
+        _ensure_role(user, READ_ROLES)
         record = _load_record(user, pk)
-        if record.student_id != user.id:
-            raise ApiException("只能撤回本人申请", "forbidden_scope", 403)
+
+        if user.role == User.ROLE_STUDENT:
+            if record.student_id != user.id:
+                raise ApiException("只能撤回本人申请", "forbidden_scope", 403)
+        elif not (user.is_superuser or record.created_by_id == user.id):
+            raise ApiException("只能撤回自己发起的补录", "forbidden_scope", 403)
+
+        withdrawable = {
+            BackfillRequest.STATUS_PENDING,
+            BackfillRequest.STATUS_AWAITING_EXAM,
+        }
 
         with transaction.atomic():
             record = BackfillRequest.objects.select_for_update().get(pk=record.pk)
-            if record.status != BackfillRequest.STATUS_PENDING:
-                raise ApiException("当前状态不允许该操作", "invalid_status", 409)
+            if record.status not in withdrawable:
+                raise ApiException("当前状态不允许撤回", "invalid_status", 409)
             record.status = BackfillRequest.STATUS_CANCELLED
             record.save(update_fields=["status", "updated_at"])
-            _add_event(record, "学生撤回申请", user, "学生撤回补录申请")
+            _add_event(record, "撤回补录申请", user, "发起人撤回补录申请")
 
         record = BackfillRequest.objects.select_related("student", "school", "klass").get(pk=record.pk)
         return ApiResponse(data=_serialize(record), message="已撤回")
@@ -988,7 +1033,7 @@ class BackfillLaunchExamView(APIView):
     """POST /api/exam/backfills/launch-exam/
 
     发起补录答题会话：
-      1. 校验 paper 已发布
+      1. 支持传 paper_id 或 publish_id（发布记录），校验试卷已发布
       2. 校验该学生在该 paper 下没有已完成的答卷
       3. 创建 Backfill（status=awaiting_exam, source_role=backfill）
       4. 创建 AnswerSheet，source='backfill'
@@ -998,52 +1043,81 @@ class BackfillLaunchExamView(APIView):
 
     def post(self, request):
         user = request.user
-        _ensure_role(user, {User.ROLE_TEACHER, User.ROLE_SCHOOL, User.ROLE_PROVINCE})
+        _ensure_role(user, {
+            User.ROLE_TEACHER, User.ROLE_SCHOOL, User.ROLE_DISTRICT,
+            User.ROLE_CITY, User.ROLE_PROVINCE,
+        })
 
-        student_id = request.data.get("student_id")
-        paper_id = request.data.get("paper_id")
-        exam_date = request.data.get("exam_date")
-        reason = (request.data.get("reason") or "").strip()
-        detail = (request.data.get("detail") or "").strip()
+        data = request.data
+        student_id = str(data.get("student_id") or "").strip()
+        paper_id = str(data.get("paper_id") or "").strip()
+        publish_id = str(data.get("publish_id") or "").strip()
+        exam_date = data.get("exam_date")
+        reason = str(data.get("reason") or "").strip()
+        detail = str(data.get("detail") or "").strip()
 
-        if not student_id or not paper_id:
-            raise ApiException("student_id 和 paper_id 必填", "missing_param", 400)
+        if not student_id.isdigit():
+            raise ApiException("student_id 必填", "missing_param", 400)
+        if not (paper_id.isdigit() or publish_id.isdigit()):
+            raise ApiException("paper_id 或 publish_id 至少传一个", "missing_param", 400)
         if not reason:
             raise ApiException("补录原因必填", "missing_param", 400)
 
-        # 1. 校验试卷已发布
-        from apps.exam.models import Paper
-        try:
-            paper = Paper.objects.get(pk=paper_id, is_deleted=False)
-        except Paper.DoesNotExist:
-            raise ApiException("试卷不存在", "paper_not_found", 404)
+        from apps.exam.models import Paper, PaperPublish
+
+        # 1. 校验试卷已发布（优先 publish_id，其次 paper_id）
+        publish = None
+        if publish_id.isdigit():
+            publish = PaperPublish.objects.select_related("paper").filter(
+                pk=int(publish_id), is_deleted=False,
+            ).first()
+            if publish is None:
+                raise ApiException("发布记录不存在", "publish_not_found", 404)
+            if publish.status != PaperPublish.STATUS_PUBLISHED:
+                raise ApiException("该发布已撤回，不能发起补录", "publish_recalled", 400)
+            paper = publish.paper
+        else:
+            paper = Paper.objects.filter(pk=int(paper_id), is_deleted=False).first()
+            if paper is None:
+                raise ApiException("试卷不存在", "paper_not_found", 404)
         if paper.status != Paper.STATUS_PUBLISHED:
             raise ApiException("只能对已发布的试卷发起补录", "paper_not_published", 400)
 
         # 2. 校验学生存在
-        try:
-            student = User.objects.get(pk=student_id, role=User.ROLE_STUDENT, is_active=True)
-        except User.DoesNotExist:
+        student = User.objects.filter(
+            pk=int(student_id), role=User.ROLE_STUDENT, is_active=True,
+        ).first()
+        if student is None:
             raise ApiException("学生不存在", "student_not_found", 404)
 
         # 3. 校验该学生在该 paper 下没有已提交的答卷
         dup = AnswerSheet.objects.filter(
-            paper_id=paper_id, student_id=student_id,
+            paper_id=paper.id, student_id=student.id,
             is_submitted=True,
             is_deleted=False,
         ).first()
         if dup:
             raise ApiException("该学生已完成此试卷，不能重复补录", "duplicate_submission", 409)
 
-        # 4. 权限：教师只能给自己所带班级的学生发起
+        # 4. 权限：按角色收敛到学生范围
         if user.role == User.ROLE_TEACHER:
-            if student_id not in _teacher_student_ids(user):
+            if student.id not in set(_teacher_student_ids(user)):
                 raise ApiException("该学生不在您的教学范围内", "forbidden_scope", 403)
         elif user.role == User.ROLE_SCHOOL:
             if student.school_id != user.school_id:
                 raise ApiException("该学生不属于本校", "forbidden_scope", 403)
+        elif user.role == User.ROLE_DISTRICT:
+            if not (student.school_id and student.school.region_id == user.region_id):
+                raise ApiException("该学生不属于本区县", "forbidden_scope", 403)
+        elif user.role == User.ROLE_CITY:
+            if not (student.school_id and student.school.region_id in services.visible_region_ids(user)):
+                raise ApiException("该学生不属于本市州", "forbidden_scope", 403)
 
-        # 5. 班级 + 学校 + 日期快照
+        # 5. 发布范围校验：学生必须落在该次发布的范围内
+        if publish is not None and not _publish_covers_student(publish, student):
+            raise ApiException("该学生不在本次发布范围内", "out_of_publish_scope", 403)
+
+        # 6. 班级 + 学校 + 日期快照
         klass_id = None
         school_id = student.school_id
         klass = ClassStudent.objects.filter(
@@ -1052,7 +1126,7 @@ class BackfillLaunchExamView(APIView):
         if klass:
             klass_id = klass.klass_id
 
-        # 6. 创建 Backfill + AnswerSheet（同一事务）
+        # 7. 创建 Backfill + AnswerSheet（同一事务）
         EXAM_TTL_DAYS = 7
         try:
             with transaction.atomic():
@@ -1077,6 +1151,7 @@ class BackfillLaunchExamView(APIView):
                 sheet = AnswerSheet.objects.create(
                     paper=paper,
                     student=student,
+                    publish=publish,
                     source="backfill",
                     started_at=timezone.now(),
                 )
@@ -1089,17 +1164,48 @@ class BackfillLaunchExamView(APIView):
                     user,
                     note=f"试卷「{paper.title}」| 过期 {record.expires_at.strftime('%Y-%m-%d')}",
                 )
+        except ApiException:
+            raise
         except Exception as exc:
             raise ApiException(f"创建补录失败：{exc}", "create_failed", 502)
 
         return ApiResponse(data={
             "backfill_id": record.id,
             "sheet_id": sheet.id,
+            "paper_id": paper.id,
+            "publish_id": publish.id if publish else None,
             "paper_name": paper.title,
             "paper_subject": paper.subject,
-            "expires_at": _fmt(record.expires_at),
+            "expires_at": timezone.localtime(record.expires_at).isoformat(),
             "sheet_url": f"/answer/{sheet.id}",
         }, message="补录答题已发起，请通知学生进入答题")
+
+
+def _publish_covers_student(publish, student):
+    """判断学生是否落在发布范围内（学校/班级/行政区）。"""
+    from apps.exam.models import PaperPublish
+
+    if publish.scope_type == PaperPublish.SCOPE_SCHOOL:
+        return publish.target_school_id is None or publish.target_school_id == student.school_id
+    if publish.scope_type == PaperPublish.SCOPE_CLASS:
+        if publish.target_class_id is None:
+            return True
+        return ClassStudent.objects.filter(
+            student=student, klass_id=publish.target_class_id,
+            status=APPROVED, is_deleted=False,
+        ).exists()
+    if publish.scope_type == PaperPublish.SCOPE_REGION:
+        if publish.target_region_id is None or student.school_id is None:
+            return True
+        # 学生学校所在区域等于目标区域，或是其下级区域
+        region = student.school.region
+        while region is not None:
+            if region.id == publish.target_region_id:
+                return True
+            region = region.parent
+        return False
+    # 年级等其他范围不做严格校验
+    return True
 
 
 # --------------------------------------------------------------------------
