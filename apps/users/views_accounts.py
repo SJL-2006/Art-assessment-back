@@ -14,6 +14,7 @@
     #35 POST batch-import/ → 学校/省级
     #36 GET  {id}/materials/ → 教师/学校
 """
+from django.db import IntegrityError
 from django.db.models import Q
 from rest_framework import mixins, permissions, viewsets
 from rest_framework.decorators import action
@@ -196,33 +197,71 @@ class AccountViewSet(BaseViewSet):
         created = 0
         skipped = 0
         errors = []
+        results = []
         for idx, item in enumerate(items):
-            username = item.get("username")
+            username = (item.get("username") or "").strip()
+            real_name = item.get("real_name") or ""
             if not username:
-                skipped += 1
-                errors.append({"index": idx, "reason": "缺少 username"})
+                # 缺账号：计入 errors（失败），不计入 skipped
+                errors.append({"index": idx, "username": "", "reason": "缺少账号"})
+                results.append({
+                    "index": idx,
+                    "username": "",
+                    "real_name": real_name,
+                    "status": "error",
+                    "reason": "缺少账号",
+                })
                 continue
             if User.objects.filter(username=username, is_active=True).exists():
                 skipped += 1
+                results.append({
+                    "index": idx,
+                    "username": username,
+                    "real_name": real_name,
+                    "status": "skipped",
+                    "reason": "账号已存在",
+                })
                 continue
-            user = User.objects.create(
-                username=username,
-                role=role,
-                real_name=item.get("real_name", ""),
-                phone=item.get("phone", ""),
-                student_no=item.get("student_no", ""),
-                staff_no=item.get("staff_no", ""),
-                school_id=item.get("school"),
-                region_id=item.get("region"),
-            )
-            password = item.get("password", "123456")
-            user.set_password(password)
-            user.save()
+            try:
+                user = User.objects.create(
+                    username=username,
+                    role=role,
+                    real_name=real_name,
+                    phone=item.get("phone", ""),
+                    student_no=item.get("student_no", ""),
+                    staff_no=item.get("staff_no", ""),
+                    school_id=item.get("school"),
+                    region_id=item.get("region"),
+                )
+                password = item.get("password", "123456")
+                user.set_password(password)
+                user.save()
+            except IntegrityError:
+                # 单条创建失败不中断整批，记为 error
+                errors.append({
+                    "index": idx, "username": username,
+                    "reason": "创建失败：账号可能已存在",
+                })
+                results.append({
+                    "index": idx,
+                    "username": username,
+                    "real_name": real_name,
+                    "status": "error",
+                    "reason": "创建失败：账号可能已存在",
+                })
+                continue
             created += 1
+            results.append({
+                "index": idx,
+                "username": username,
+                "real_name": real_name,
+                "status": "created",
+                "reason": "",
+            })
 
         return ApiResponse(
-            {"created": created, "skipped": skipped, "errors": errors[:10]},
-            message=f"导入完成：成功 {created} 个，跳过 {skipped} 个",
+            {"created": created, "skipped": skipped, "errors": errors, "results": results},
+            message=f"导入完成：成功 {created} 个，跳过 {skipped} 个，失败 {len(errors)} 个",
         )
 
     # -------------------- #36 下载身份材料 --------------------
