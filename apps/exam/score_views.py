@@ -15,10 +15,11 @@
 """
 from decimal import Decimal, InvalidOperation
 
+from drf_spectacular.utils import extend_schema
 from openpyxl import load_workbook
 from rest_framework.views import APIView
 
-from apps.classroom.models import ClassRoom, ClassStudent
+from apps.classroom.models import ClassRoom, ClassStudent, ClassTeacher
 from apps.common.exceptions import ApiException
 from apps.common.permissions import has_role
 from apps.common.response import ApiResponse, ErrorCode
@@ -35,6 +36,36 @@ SUBJECT_NAME_MAP = {
     "music": "音乐", "音乐": "music",
     "art": "美术", "美术": "art",
 }
+
+EXTRACURRICULAR_SUBJECTS = ("art", "music")
+
+
+def _teacher_review_subjects(user):
+    """教师可审核的课外材料学科集合；None 表示不限学科（班主任）。
+
+    数据来源：
+    - 班主任（teacher_type=head 或担任某班 head_teacher）→ 不限学科
+    - 科任教师 → ClassTeacher 已通过的教学科目 code（teaching_subjects）
+      兜底兼容旧的 users.teacher_subject 字段
+    """
+    is_head = (
+        getattr(user, "teacher_type", "") == User.TEACHER_TYPE_HEAD
+        or ClassRoom.objects.filter(head_teacher=user, is_deleted=False).exists()
+    )
+    if is_head:
+        return None
+
+    codes = set(
+        ClassTeacher.objects.filter(
+            teacher=user, status=services.APPROVED, is_deleted=False,
+        )
+        .exclude(course__isnull=True)
+        .values_list("course__code", flat=True)
+    )
+    codes = {code for code in codes if code in EXTRACURRICULAR_SUBJECTS}
+    if not codes and getattr(user, "teacher_subject", ""):
+        codes = {user.teacher_subject}
+    return codes
 
 
 def _student_scores(student):
@@ -529,26 +560,44 @@ class TeacherAnswerSheetDetailView(APIView):
 # ---------------------------------------------------------------------------
 
 class TeacherExtracurricularListView(APIView):
-    """GET /api/exam/teacher/extracurricular/  教师审核列表。
+    """GET /api/exam/teacher/extracurricular/  教师审核列表（旧版，建议迁移到
+    /api/exam/extracurricular/review/）。
+
+    学科隔离由后端按身份强制执行，忽略前端 subject 参数：
+    - 班主任：本班学生全部学科
+    - 科任教师：本班学生中本人任教学科（teaching_subjects）
+    - 学校管理员：本校全部（保留原有能力，支持 subject 过滤）
 
     Query 参数：
     - status: pending / approved / rejected  （空=全部）
     - klass_id: 班级过滤（空=全部所带班级）
-    - subject: 学科过滤 music/art（空=全部）
     """
 
     permission_classes = [has_role(User.ROLE_TEACHER, User.ROLE_SCHOOL)]
 
+    @extend_schema(deprecated=True)
     def get(self, request):
-        from django.db.models import Count
-
         user = request.user
         qs = ExtracurricularUpload.objects.filter(is_deleted=False).select_related("student")
 
-        # 权限范围：教师只能看自己所带班级学生的；学校管理员看全校
+        # 权限范围 + 学科隔离
+        base_qs = ExtracurricularUpload.objects.filter(is_deleted=False)
         if user.role == User.ROLE_TEACHER:
             student_ids = _teacher_student_ids(user)
-            qs = qs.filter(student_id__in=student_ids)
+            base_qs = base_qs.filter(student_id__in=student_ids)
+            allowed_subjects = _teacher_review_subjects(user)
+            if allowed_subjects is None:
+                # 班主任：本班全部学科（无学科的历史数据不进入审核列表）
+                base_qs = base_qs.exclude(subject="")
+            else:
+                base_qs = base_qs.filter(subject__in=allowed_subjects)
+        else:
+            # 学校管理员：保留原有 subject 过滤
+            subject = (request.GET.get("subject") or "").strip()
+            if subject in EXTRACURRICULAR_SUBJECTS:
+                base_qs = base_qs.filter(subject=subject)
+
+        qs = base_qs
 
         # 状态过滤
         status = request.GET.get("status", "").strip()
@@ -558,7 +607,6 @@ class TeacherExtracurricularListView(APIView):
         # 班级过滤（教师只传自己所带的班级 id）
         klass_id = request.GET.get("klass_id", "").strip()
         if klass_id.isdigit():
-            from apps.classroom.models import ClassStudent
             qs = qs.filter(
                 student_id__in=ClassStudent.objects.filter(
                     klass_id=int(klass_id), is_deleted=False
@@ -579,8 +627,14 @@ class TeacherExtracurricularListView(APIView):
         qs = qs.order_by("-created_at")
 
         # 分页
-        page = int(request.GET.get("page", 1) or 1)
-        page_size = int(request.GET.get("page_size", 20) or 20)
+        try:
+            page = max(int(request.GET.get("page", 1) or 1), 1)
+        except (TypeError, ValueError):
+            page = 1
+        try:
+            page_size = int(request.GET.get("page_size", 20) or 20)
+        except (TypeError, ValueError):
+            page_size = 20
         page_size = max(1, min(page_size, 100))
         total = qs.count()
         start = (page - 1) * page_size
@@ -608,9 +662,6 @@ class TeacherExtracurricularListView(APIView):
             }
 
         # 三种状态计数（前端 tab 用，在权限过滤后的 base_qs 基础上）
-        base_qs = ExtracurricularUpload.objects.filter(is_deleted=False)
-        if user.role == User.ROLE_TEACHER:
-            base_qs = base_qs.filter(student_id__in=_teacher_student_ids(user))
         counts = {
             "pending":  base_qs.filter(status=ExtracurricularUpload.STATUS_PENDING).count(),
             "approved": base_qs.filter(status=ExtracurricularUpload.STATUS_APPROVED).count(),
@@ -629,12 +680,15 @@ class TeacherExtracurricularListView(APIView):
 class TeacherExtracurricularReviewView(APIView):
     """POST /api/exam/teacher/extracurricular/{id}/review/  审核通过或驳回。
 
+    旧版接口，建议迁移到 POST /api/exam/extracurricular/{id}/review/。
+
     Body:
         { "action": "approve"|"reject", "note": "可选，审核备注" }
     """
 
     permission_classes = [has_role(User.ROLE_TEACHER, User.ROLE_SCHOOL)]
 
+    @extend_schema(deprecated=True)
     def post(self, request, pk):
         from django.utils import timezone
 
@@ -645,11 +699,13 @@ class TeacherExtracurricularReviewView(APIView):
 
         user = request.user
 
-        # 权限：教师只能审核自己所带班级学生的
+        # 权限：教师只能审核自己所带班级学生的，且科任教师只能审核本人学科
         if user.role == User.ROLE_TEACHER:
-            allowed = _teacher_student_ids(user)
-            if upload.student_id not in allowed:
+            if upload.student_id not in set(_teacher_student_ids(user)):
                 raise ApiException("没有操作权限", status=403)
+            allowed_subjects = _teacher_review_subjects(user)
+            if allowed_subjects is not None and upload.subject not in allowed_subjects:
+                raise ApiException("不能审核其他学科的材料", status=403)
 
         action = request.data.get("action", "")
         note = (request.data.get("note") or "").strip()
@@ -714,31 +770,18 @@ def _extracurricular_review_row(request, item, class_map=None):
 
 
 class ExtracurricularReviewListView(APIView):
-    """GET /api/exam/extracurricular/review/ 教师按任教学科查看课外材料。
+    """GET /api/exam/extracurricular/review/ 教师查看课外材料审核列表。
 
-    学科隔离由后端强制：只返回该教师档案学科（users.teacher_subject）的材料，
-    忽略前端传入的 subject 参数。
+    身份隔离由后端强制（忽略前端 subject 参数）：
+    - 班主任：本班学生全部学科
+    - 科任教师：本班学生中本人任教学科（teaching_subjects）
     """
 
     permission_classes = [has_role(User.ROLE_TEACHER)]
 
     def get(self, request):
-        subject = (request.user.teacher_subject or "").strip()
-        if subject not in dict(ExtracurricularUpload.SUBJECT_CHOICES):
-            # 未配置任教学科：没有任何可审核材料
-            return ApiResponse(data={
-                "list": [], "total": 0, "page": 1, "page_size": 100,
-                "counts": {"pending": 0, "approved": 0, "rejected": 0},
-            })
-
-        base_qs = ExtracurricularUpload.objects.filter(
-            is_deleted=False, subject=subject,
-        ).select_related("student")
-
-        qs = base_qs
-        status = (request.GET.get("status") or "").strip()
-        if status in dict(ExtracurricularUpload.STATUS_CHOICES):
-            qs = qs.filter(status=status)
+        user = request.user
+        allowed_subjects = _teacher_review_subjects(user)
 
         try:
             page = max(int(request.GET.get("page", 1) or 1), 1)
@@ -749,6 +792,24 @@ class ExtracurricularReviewListView(APIView):
         except (TypeError, ValueError):
             page_size = 100
         page_size = max(1, min(page_size, 200))
+
+        # 科任教师且无任何任教学科：没有任何可审核材料
+        if allowed_subjects is not None and not allowed_subjects:
+            return ApiResponse(data={
+                "list": [], "total": 0, "page": page, "page_size": page_size,
+                "counts": {"pending": 0, "approved": 0, "rejected": 0},
+            })
+
+        base_qs = ExtracurricularUpload.objects.filter(
+            is_deleted=False, student_id__in=_teacher_student_ids(user),
+        ).exclude(subject="").select_related("student")
+        if allowed_subjects is not None:
+            base_qs = base_qs.filter(subject__in=allowed_subjects)
+
+        qs = base_qs
+        status = (request.GET.get("status") or "").strip()
+        if status in dict(ExtracurricularUpload.STATUS_CHOICES):
+            qs = qs.filter(status=status)
 
         total = qs.count()
         start = (page - 1) * page_size
@@ -765,7 +826,9 @@ class ExtracurricularReviewListView(APIView):
             "total": total,
             "page": page,
             "page_size": page_size,
-            "subject": subject,
+            "subjects": (
+                ["art", "music"] if allowed_subjects is None else sorted(allowed_subjects)
+            ),
             "counts": counts,
         })
 
@@ -788,8 +851,11 @@ class ExtracurricularReviewItemView(APIView):
         if upload is None:
             raise ApiException("资源不存在", ErrorCode.NOT_FOUND, 404)
 
-        teacher_subject = (request.user.teacher_subject or "").strip()
-        if upload.subject != teacher_subject:
+        user = request.user
+        if upload.student_id not in set(_teacher_student_ids(user)):
+            raise ApiException("没有操作权限", ErrorCode.FORBIDDEN, 403)
+        allowed_subjects = _teacher_review_subjects(user)
+        if allowed_subjects is not None and upload.subject not in allowed_subjects:
             raise ApiException("不能审核其他学科的材料", ErrorCode.FORBIDDEN, 403)
 
         raw_action = str(request.data.get("action") or "").strip().lower()
