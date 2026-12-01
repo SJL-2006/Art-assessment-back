@@ -28,7 +28,12 @@ class ClassStudentSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = ClassStudent
-        fields = "__all__"
+        # approved_key 是内部唯一性约束字段，不对外暴露
+        fields = (
+            "id", "klass", "student", "status",
+            "created_at", "updated_at", "is_deleted", "deleted_at",
+            "student_username", "student_real_name", "student_no",
+        )
 
 
 class ClassTeacherSerializer(serializers.ModelSerializer):

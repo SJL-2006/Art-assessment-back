@@ -331,7 +331,13 @@ class Command(BaseCommand):
             stu_nos = [o.username for o in stu_objs]
             stu_id_map = {u.username: u.id for u in User.objects.filter(username__in=stu_nos)}
             ClassStudent.objects.bulk_create(
-                [ClassStudent(klass_id=klass_id, student_id=stu_id_map[n], status=APPROVED) for n in stu_nos],
+                [
+                    ClassStudent(
+                        klass_id=klass_id, student_id=stu_id_map[n],
+                        status=APPROVED, approved_key=stu_id_map[n],
+                    )
+                    for n in stu_nos
+                ],
                 batch_size=500,
             )
             student_count += size

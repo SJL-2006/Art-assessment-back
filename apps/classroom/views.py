@@ -8,9 +8,11 @@
 """
 import secrets
 import string
+from django.db import IntegrityError, transaction
 from django.db.models import Case, Count, Exists, OuterRef, Q, Value, When
 from django.db.models.fields import BooleanField
 from django.utils import timezone
+from drf_spectacular.utils import extend_schema
 from rest_framework import mixins, permissions, viewsets
 from rest_framework.decorators import action
 
@@ -110,8 +112,11 @@ class ClassRoomViewSet(BaseViewSet):
         if self.action in ("join", "quit", "change"):
             return [has_role(User.ROLE_STUDENT)()]
         # 教师专属 action
-        if self.action in ("approve_student", "approve_teacher", "join_teacher", "remove_student"):
+        if self.action in ("approve_student", "approve_teacher", "join_teacher"):
             return [has_role(User.ROLE_TEACHER)()]
+        # 把学生移出班级：班主任或学校管理员（在 action 内按对象校验）
+        if self.action == "remove_student":
+            return [has_role(User.ROLE_TEACHER, User.ROLE_SCHOOL)()]
         # 教师/学校都可
         if self.action in ("list", "create", "update", "partial_update", "destroy", "import_students"):
             return [has_role(User.ROLE_TEACHER, User.ROLE_SCHOOL)()]
@@ -196,8 +201,8 @@ class ClassRoomViewSet(BaseViewSet):
         return ClassStudent.objects.filter(
             klass=klass, student=user, status=APPROVED, is_deleted=False,
         ).exists()
-    def _ensure_membership(klass, student):
-        """取或恢复班级-学生关系：已软删除的行复活为待审核，避免命中 unique_together。"""
+    def _ensure_membership(self, klass, student):
+        """取或恢复班级-学生关系：已软删除/曾被拒绝的行重置为待审核，避免命中 unique_together。"""
         cs = ClassStudent.objects.filter(klass=klass, student=student).first()
         if cs is None:
             return ClassStudent.objects.create(klass=klass, student=student, status=PENDING)
@@ -206,6 +211,9 @@ class ClassRoomViewSet(BaseViewSet):
             cs.deleted_at = None
             cs.status = PENDING
             cs.save(update_fields=["is_deleted", "deleted_at", "status", "updated_at"])
+        elif cs.status != PENDING:
+            cs.status = PENDING
+            cs.save(update_fields=["status", "updated_at"])
         return cs
 
     # -------------------- 学生查询自己的班级 --------------------
@@ -251,18 +259,21 @@ class ClassRoomViewSet(BaseViewSet):
         klass = self._get_raw_class(pk)
         if klass.school_id != request.user.school_id:
             raise ApiException("只能加入本校班级", code=403, status=403)
-        cs = ClassStudent.objects.filter(klass=klass, student=request.user, is_deleted=False).first()
-        if cs:
+        cs = ClassStudent.objects.filter(klass=klass, student=request.user).first()
+        if cs and not cs.is_deleted:
             if cs.status == APPROVED:
                 raise ApiException("你已是该班级成员")
             if cs.status == PENDING:
                 raise ApiException("已有待审核申请，请等待班主任处理")
-            cs.status = PENDING
-            cs.save(update_fields=["status", "updated_at"])
-            return ApiResponse(ClassStudentSerializer(cs).data, message="已重新提交申请")
-
-        cs = self._ensure_membership(klass, request.user)
-        return ApiResponse(ClassStudentSerializer(cs).data, message="申请已提交", status=201)
+        # 无记录 / 已软删 / 曾被拒绝：统一「创建或复活为 pending」
+        # 学生在其他班已有 approved 时仍允许提交申请，由目标班审核时再拦截
+        existed = cs is not None
+        try:
+            cs = self._ensure_membership(klass, request.user)
+        except IntegrityError:
+            raise ApiException("申请提交失败，请稍后重试", code=409, status=409)
+        msg = "已重新提交申请" if existed else "申请已提交"
+        return ApiResponse(ClassStudentSerializer(cs).data, message=msg, status=201)
 
     # -------------------- 教师申请加入班级（科任教师） --------------------
 
@@ -324,32 +335,60 @@ class ClassRoomViewSet(BaseViewSet):
 
     # -------------------- #24 学生换班 --------------------
 
+    @extend_schema(request=ChangeClassSerializer)
     @action(detail=True, methods=["post"], url_path="change")
     def change(self, request, pk=None):
+        """换班：无需审核，直接生效。事务内退出原班 + 加入目标班，任一步失败整体回滚。"""
         ser = ChangeClassSerializer(data=request.data)
         ser.is_valid(raise_exception=True)
         target_id = ser.validated_data["target_class_id"]
 
         klass = self._get_raw_class(pk)
-        current = ClassStudent.objects.filter(
-            klass=klass, student=request.user, is_deleted=False, status=APPROVED,
-        ).first()
-        if not current:
-            raise ApiException("你不是该班级成员，无法换班")
-        current.is_deleted = True
-        current.deleted_at = timezone.now()
-        current.save(update_fields=["is_deleted", "deleted_at", "updated_at"])
-
         target = ClassRoom.objects.filter(id=target_id, is_deleted=False).first()
         if not target:
             raise ApiException("目标班级不存在")
         if target.school_id != request.user.school_id:
             raise ApiException("只能转入本校班级", code=403, status=403)
-        cs = self._ensure_membership(target, request.user)
-        return ApiResponse(ClassStudentSerializer(cs).data, message="换班申请已提交", status=201)
+        if target.id == klass.id:
+            raise ApiException("你已在该班级")
+
+        try:
+            with transaction.atomic():
+                current = (
+                    ClassStudent.objects.select_for_update()
+                    .filter(klass=klass, student=request.user, is_deleted=False, status=APPROVED)
+                    .first()
+                )
+                if not current:
+                    raise ApiException("你不是该班级成员，无法换班")
+                # 先退出原班（释放活跃唯一键）
+                current.is_deleted = True
+                current.deleted_at = timezone.now()
+                current.save(update_fields=["is_deleted", "deleted_at", "updated_at"])
+
+                # 目标班：直接置为 approved（有旧记录则复活）
+                cs = (
+                    ClassStudent.objects.select_for_update()
+                    .filter(klass=target, student=request.user)
+                    .first()
+                )
+                if cs is not None:
+                    cs.is_deleted = False
+                    cs.deleted_at = None
+                    cs.status = APPROVED
+                    cs.save(update_fields=["is_deleted", "deleted_at", "status", "updated_at"])
+                else:
+                    cs = ClassStudent.objects.create(
+                        klass=target, student=request.user, status=APPROVED,
+                    )
+        except IntegrityError:
+            raise ApiException("你已在其他班级，无法重复加入", code=409, status=409)
+
+        return ApiResponse(ClassStudentSerializer(cs).data, message="换班成功")
 
     # -------------------- #25 教师审核学生申请 --------------------
 
+    @extend_schema(request=ApproveResultSerializer)
     @action(detail=True, methods=["post"], url_path=r"students/(?P<sid>[^/.]+)/approve")
     def approve_student(self, request, pk=None, sid=None):
         klass = self._get_raw_class(pk)
@@ -363,14 +402,38 @@ class ClassRoomViewSet(BaseViewSet):
         ser.is_valid(raise_exception=True)
         approved = ser.validated_data["approved"]
 
-        cs = ClassStudent.objects.filter(klass=klass, student_id=sid, is_deleted=False).first()
-        if not cs:
-            raise ApiException("未找到该学生的申请记录")
-        if cs.status != PENDING:
-            raise ApiException("该申请已处理过")
+        try:
+            with transaction.atomic():
+                cs = (
+                    ClassStudent.objects.select_for_update()
+                    .filter(klass=klass, student_id=sid, is_deleted=False)
+                    .first()
+                )
+                if not cs:
+                    raise ApiException("未找到该学生的申请记录")
+                if cs.status != PENDING:
+                    raise ApiException("该申请已处理过")
 
-        cs.status = APPROVED if approved else REJECTED
-        cs.save(update_fields=["status", "updated_at"])
+                if approved:
+                    # 一人一班：学生已在其他班级时拒绝，要求走换班流程
+                    other = (
+                        ClassStudent.objects.select_for_update()
+                        .filter(student_id=sid, status=APPROVED, is_deleted=False)
+                        .exclude(pk=cs.pk)
+                        .select_related("klass")
+                        .first()
+                    )
+                    if other:
+                        raise ApiException(
+                            f"该生已在「{other.klass.name}」，请走换班流程",
+                            code=409, status=409,
+                        )
+
+                cs.status = APPROVED if approved else REJECTED
+                cs.save(update_fields=["status", "updated_at"])
+        except IntegrityError:
+            raise ApiException("该生已在其他班级，请走换班流程", code=409, status=409)
+
         msg = "审核通过" if approved else "已拒绝"
         return ApiResponse(ClassStudentSerializer(cs).data, message=msg)
 
@@ -378,10 +441,16 @@ class ClassRoomViewSet(BaseViewSet):
 
     @action(detail=True, methods=["post"], url_path=r"students/(?P<sid>[^/.]+)/remove")
     def remove_student(self, request, pk=None, sid=None):
-        """把已入班的学生移出班级——仅班级班主任有权限（软删除）。"""
+        """把已入班的学生移出班级——班主任或学校管理员（本校），软删除。"""
         klass = self._get_raw_class(pk)
-        if klass.head_teacher_id != request.user.id:
-            raise ApiException("只有班主任能把学生移出班级", code=403, status=403)
+        if request.user.role == User.ROLE_TEACHER:
+            if klass.head_teacher_id != request.user.id:
+                raise ApiException("只有班主任能把学生移出班级", code=403, status=403)
+        elif request.user.role == User.ROLE_SCHOOL:
+            if klass.school_id != request.user.school_id:
+                raise ApiException("只能操作本校班级", code=403, status=403)
+        else:
+            raise ApiException("没有操作权限", code=403, status=403)
 
         cs = ClassStudent.objects.filter(klass=klass, student_id=sid, is_deleted=False).first()
         if not cs:
@@ -394,6 +463,7 @@ class ClassRoomViewSet(BaseViewSet):
 
     # -------------------- #26 班主任审核科任教师 --------------------
 
+    @extend_schema(request=ApproveResultSerializer)
     @action(detail=True, methods=["post"], url_path=r"teachers/(?P<tid>[^/.]+)/approve")
     def approve_teacher(self, request, pk=None, tid=None):
         klass = self._get_raw_class(pk)
@@ -482,6 +552,19 @@ class ClassRoomViewSet(BaseViewSet):
             ):
                 membership[cs.student_id] = cs
 
+        # 预取学生已在「其他班级」的活跃关系，用于返回 already_in_other_class
+        other_class = {}
+        if user_map:
+            for cs in (
+                ClassStudent.objects.filter(
+                    student_id__in=[u.id for u in user_map.values()],
+                    status=APPROVED, is_deleted=False,
+                )
+                .exclude(klass=klass)
+                .select_related("klass")
+            ):
+                other_class[cs.student_id] = cs.klass.name
+
         created = 0
         skipped = 0
         not_found = []
@@ -515,31 +598,8 @@ class ClassRoomViewSet(BaseViewSet):
                 continue
 
             cs = membership.get(user.id)
-            if cs is None:
-                # 无关系 → 新建
-                ClassStudent.objects.create(klass=klass, student=user, status=APPROVED)
-                created += 1
-                results.append({
-                    "student_no": sno,
-                    "name": name,
-                    "status": "added",
-                    "reason": "",
-                })
-            elif cs.is_deleted:
-                # 关系已软删 → 复活，避免命中 unique_together
-                cs.is_deleted = False
-                cs.deleted_at = None
-                cs.status = APPROVED
-                cs.save(update_fields=["is_deleted", "deleted_at", "status", "updated_at"])
-                created += 1
-                results.append({
-                    "student_no": sno,
-                    "name": name,
-                    "status": "added",
-                    "reason": "",
-                })
-            else:
-                # 已在本班（未软删）→ 跳过
+            if cs is not None and not cs.is_deleted:
+                # 已在本班（含待审核）→ 跳过
                 skipped += 1
                 results.append({
                     "student_no": sno,
@@ -547,6 +607,48 @@ class ClassRoomViewSet(BaseViewSet):
                     "status": "already_in_class",
                     "reason": "已在本班",
                 })
+                continue
+
+            # 一人一班：已在其他班级时不静默新增，返回班级名
+            if user.id in other_class:
+                skipped += 1
+                results.append({
+                    "student_no": sno,
+                    "name": name,
+                    "status": "already_in_other_class",
+                    "reason": f"已在「{other_class[user.id]}」",
+                    "class_name": other_class[user.id],
+                })
+                continue
+
+            try:
+                if cs is None:
+                    # 无关系 → 新建
+                    ClassStudent.objects.create(klass=klass, student=user, status=APPROVED)
+                else:
+                    # 关系已软删 → 复活，避免命中 unique_together
+                    cs.is_deleted = False
+                    cs.deleted_at = None
+                    cs.status = APPROVED
+                    cs.save(update_fields=["is_deleted", "deleted_at", "status", "updated_at"])
+            except IntegrityError:
+                # 并发下已被其他班占用活跃唯一键
+                skipped += 1
+                results.append({
+                    "student_no": sno,
+                    "name": name,
+                    "status": "already_in_other_class",
+                    "reason": "已在其他班级",
+                })
+                continue
+
+            created += 1
+            results.append({
+                "student_no": sno,
+                "name": name,
+                "status": "added",
+                "reason": "",
+            })
 
         total = len(results)
         return ApiResponse(

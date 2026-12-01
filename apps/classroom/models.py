@@ -36,7 +36,13 @@ class ClassRoom(BaseModel):
 
 
 class ClassStudent(BaseModel):
-    """学生加入班级（含审核状态）。"""
+    """学生加入班级（含审核状态）。
+
+    approved_key： 同一学生最多只能有一条「已通过且未删除」的成员关系。
+    MySQL 不支持条件唯一索引，故用一个可空唯一列承载：
+        活跃 approved 时写入 student_id，其余状态为 NULL（MySQL 允许多个 NULL）。
+    由 save() 自动维护，避免各处写入路径遗漏。
+    """
     klass = models.ForeignKey(
         ClassRoom, on_delete=models.CASCADE, related_name="students", verbose_name="班级",
     )
@@ -44,11 +50,25 @@ class ClassStudent(BaseModel):
         "users.User", on_delete=models.CASCADE, related_name="class_memberships", verbose_name="学生",
     )
     status = models.CharField("状态", max_length=16, choices=STATUS_CHOICES, default=PENDING)
+    approved_key = models.BigIntegerField(
+        "活跃班级唯一键", null=True, blank=True, unique=True, editable=False,
+        help_text="活跃 approved 时=student_id，其余为 NULL；仅用于唯一性约束",
+    )
 
     class Meta:
         db_table = "classroom_class_student"
         verbose_name = "班级学生"
         unique_together = [("klass", "student")]
+
+    def save(self, *args, **kwargs):
+        # 自动维护活跃键：只有「已通过且未删除」才占用唯一键
+        self.approved_key = (
+            self.student_id if self.status == APPROVED and not self.is_deleted else None
+        )
+        update_fields = kwargs.get("update_fields")
+        if update_fields is not None:
+            kwargs["update_fields"] = set(update_fields) | {"approved_key"}
+        super().save(*args, **kwargs)
 
 
 class ClassTeacher(BaseModel):
