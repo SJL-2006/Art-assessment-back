@@ -13,9 +13,18 @@ from apps.users.models import User
 class LogSimpleSerializer(serializers.ModelSerializer):
     """操作日志最小序列化器。"""
 
+    user_name = serializers.SerializerMethodField()
+
     class Meta:
         model = OperationLog
         fields = "__all__"
+
+    def get_user_name(self, obj):
+        """操作人姓名：优先真实姓名，其次用户名；未登录请求返回空。"""
+        user = obj.user
+        if not user:
+            return ""
+        return user.real_name or user.username
 
 
 class LogViewSet(mixins.ListModelMixin, viewsets.GenericViewSet):
@@ -36,7 +45,7 @@ class LogViewSet(mixins.ListModelMixin, viewsets.GenericViewSet):
     permission_classes = [has_role(User.ROLE_PROVINCE, User.ROLE_QB_ADMIN)]
 
     def get_queryset(self):
-        qs = OperationLog.objects.all()
+        qs = OperationLog.objects.select_related("user").all()
         module = self.request.query_params.get("module")
         method = self.request.query_params.get("method")
         path = self.request.query_params.get("path")

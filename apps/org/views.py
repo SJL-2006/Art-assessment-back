@@ -68,9 +68,11 @@ class SchoolViewSet(BaseViewSet):
 
     def get_permissions(self):
         # 教师读学校列表：学生导入时需选择归属学校
+        # 学校管理员读：控制台展示本校详情
         if self.action in ("list", "retrieve"):
             return [has_role(
-                User.ROLE_TEACHER, User.ROLE_DISTRICT, User.ROLE_CITY, User.ROLE_PROVINCE,
+                User.ROLE_TEACHER, User.ROLE_SCHOOL, User.ROLE_DISTRICT,
+                User.ROLE_CITY, User.ROLE_PROVINCE,
             )()]
         return [has_role(User.ROLE_DISTRICT, User.ROLE_CITY, User.ROLE_PROVINCE)()]
 
@@ -84,6 +86,10 @@ class SchoolViewSet(BaseViewSet):
         directly = self.request.query_params.get("directly_affiliated")
         if directly is not None:
             qs = qs.filter(is_directly_affiliated=directly in ("1", "true", "True"))
+        # 学校管理员只能看本校
+        user = self.request.user
+        if not user.is_superuser and getattr(user, "role", None) == User.ROLE_SCHOOL:
+            return qs.filter(id=user.school_id) if user.school_id else qs.none()
         # 按当前用户 scope 收敛
-        qs = filter_by_scope(qs, self.request.user, region_field="region", school_field=None)
+        qs = filter_by_scope(qs, user, region_field="region", school_field=None)
         return qs
