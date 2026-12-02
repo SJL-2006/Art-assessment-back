@@ -1,7 +1,10 @@
 """题库：课程、章节、试题及其嵌套资源与审核接口。"""
-from django.db.models import Case, Count, IntegerField, Q, Value, When
+from django.db.models import Case, Count, IntegerField, Prefetch, Q, Value, When
+from django.utils import timezone
 from drf_spectacular.utils import extend_schema
 from rest_framework.decorators import action
+from rest_framework.parsers import FormParser, MultiPartParser
+from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from apps.classroom.models import APPROVED, ClassTeacher
@@ -9,13 +12,17 @@ from apps.common.exceptions import ApiException
 from apps.common.permissions import has_role
 from apps.common.response import ApiResponse, ErrorCode
 from apps.common.views import BaseViewSet
-from apps.questionbank.models import Chapter, Course, Question, QuestionResource, QuestionReview
+from apps.questionbank.models import (
+    Chapter, Course, Question, QuestionResource, QuestionResourceLink,
+    QuestionReview, Resource,
+)
 from apps.questionbank.serializers import (
     ChapterSerializer,
     CourseSerializer,
     QuestionResourceSerializer,
     QuestionReviewSerializer,
     QuestionSerializer,
+    ResourceSerializer,
     ReviewRequestSerializer,
 )
 from apps.users.models import User
@@ -61,7 +68,8 @@ class ChapterViewSet(BaseViewSet):
     queryset = Chapter.objects.all()
     serializer_class = ChapterSerializer
     search_fields = ["name"]
-    ordering_fields = ["id", "sort"]
+    ordering_fields = ["sort", "id"]
+    ordering = ["sort", "id"]
 
     def get_permissions(self):
         if self.action in ("list", "retrieve"):
@@ -70,23 +78,41 @@ class ChapterViewSet(BaseViewSet):
 
     def get_queryset(self):
         qs = super().get_queryset()
-        course = self.request.query_params.get("course")
+        params = self.request.query_params
+        course = params.get("course")
+        parent = params.get("parent")
+        parent_isnull = params.get("parent__isnull")
+        status = params.get("status")
         if course:
             qs = qs.filter(course_id=course)
+        # 支持两种参数格式：?parent=5 或 ?parent__isnull=true
+        if parent is not None and parent != "":
+            qs = qs.filter(parent_id=parent)
+        elif parent_isnull is not None:
+            qs = qs.filter(parent__isnull=parent_isnull.lower() in ("true", "1", "yes"))
+        if status:
+            qs = qs.filter(status=status)
         return qs
+
+    def perform_destroy(self, instance):
+        """删除章节时同时删除下属小节（软删）。"""
+        Chapter.objects.filter(parent=instance).update(
+            is_deleted=True, deleted_at=timezone.now(),
+        )
+        super().perform_destroy(instance)
 
 
 class QuestionViewSet(BaseViewSet):
-    """试题 CRUD 及嵌套资源/审核接口。"""
-    # 默认排序：按编号（id）从小到大。全部学科时直接按编号顺序排列；
-    # 选择具体学科（subject 筛选）后同样按编号从小到大。
+    """试题 CRUD 及 M2M 资源关联/上传接口。"""
     queryset = (
         Question.objects.select_related("course", "chapter")
-        .order_by("id")
+        .prefetch_related("resources")
+        .order_by("-created_at")
     )
     serializer_class = QuestionSerializer
     search_fields = ["stem"]
-    ordering_fields = ["id", "difficulty", "score"]
+    ordering_fields = ["id", "created_at", "updated_at", "difficulty", "score"]
+    ordering = ["-created_at"]
 
     def get_permissions(self):
         if self.action in ("review_question", "list_reviews"):
@@ -124,52 +150,129 @@ class QuestionViewSet(BaseViewSet):
             qs = qs.filter(creator__role__in=(User.ROLE_QB_ADMIN, User.ROLE_PROVINCE))
         elif creator_role in ("教师", "teacher"):
             qs = qs.filter(creator__role=User.ROLE_TEACHER)
-        # 学科筛选（音乐/美术）：按课程代码过滤。音乐可能拆分为多个课程
-        # （如 音乐鉴赏 / 初中音乐 / 高中音乐 / 小学音乐，code 均为 "music"），
-        # 因此不能只按单个 course_id 过滤，需按 course.code 聚合。
+        # 学科筛选（音乐/美术）：按课程代码过滤
         subject = params.get("subject")
         if subject:
             code = "art" if subject in ("art", "美术") else "music"
             qs = qs.filter(course__code=code)
         return qs
 
-    def _submitted_status(self):
-        """题库管理员提交直接生效，其他端（教师/省/市/区县/学校）提交进入待审核。"""
-        if self.request.user.role == User.ROLE_QB_ADMIN:
-            return Question.STATUS_APPROVED
-        return Question.STATUS_PENDING
+    def _is_qb_admin(self):
+        return self.request.user.role == User.ROLE_QB_ADMIN
 
     def perform_create(self, serializer):
-        """创建试题时记录创建人，并按提交端决定是否需要审核。"""
-        serializer.save(creator=self.request.user, status=self._submitted_status())
+        """新增试题：题库管理员直接 approved，其他端进 pending 待审核。"""
+        status = Question.STATUS_APPROVED if self._is_qb_admin() else Question.STATUS_PENDING
+        serializer.save(creator=self.request.user, status=status)
 
     def perform_update(self, serializer):
-        """修改试题后按提交端决定是否需要重新审核。"""
-        serializer.save(status=self._submitted_status())
+        """修改试题：题库管理员直接 approved，其他端改后统一进 pending。"""
+        status = Question.STATUS_APPROVED if self._is_qb_admin() else Question.STATUS_PENDING
+        serializer.save(status=status)
 
-    @extend_schema(
-        request=QuestionResourceSerializer,
-        responses={201: QuestionResourceSerializer},
-    )
-    @action(detail=True, methods=["post"], url_path="resources")
-    def upload_resource(self, request, pk=None):
-        """上传试题资源（音频/图片/视频）。"""
+    def perform_destroy(self, instance):
+        """删除试题：只有题库管理员能直接删。其他端走审核流，禁止直接删。"""
+        if not self._is_qb_admin():
+            raise ApiException(
+                "非题库管理员不能直接删除试题，请联系管理员审核。",
+                code=ErrorCode.PERMISSION_DENIED,
+                status=403,
+            )
+        super().perform_destroy(instance)
+
+    # ========================================================================
+    # M2M 关联接口（新方案：资源库共享）
+    # ========================================================================
+
+    @extend_schema(responses={200: ResourceSerializer(many=True)})
+    @action(detail=True, methods=["get"], url_path="resources")
+    def list_resources(self, request, pk=None):
+        """GET 列出试题已关联的资源（M2M through 表带 option_key）。"""
         question = self.get_object()
-        serializer = QuestionResourceSerializer(data=request.data)
-        serializer.is_valid(raise_exception=True)
-        serializer.save(question=question)
-        return ApiResponse(serializer.data, message="资源上传成功", status=201)
+        # 通过 through 表查询，把 option_key 带到 serializer
+        links = (
+            QuestionResourceLink.objects.select_related("resource")
+            .filter(question=question, resource__is_deleted=False)
+            .order_by("option_key", "created_at")
+        )
+        data = []
+        for link in links:
+            s = ResourceSerializer(link.resource).data
+            s["option_key"] = link.option_key
+            data.append(s)
+        return Response(data)
+
+    @extend_schema(responses={200: ResourceSerializer})
+    @action(detail=True, methods=["post"], url_path="link-resource")
+    def link_resource(self, request, pk=None):
+        """POST 关联一个已有资源到本题（通过 through 表，可带 option_key）。"""
+        question = self.get_object()
+        resource_id = request.data.get("resource_id")
+        option_key = request.data.get("option_key", "")
+        if not resource_id:
+            raise ApiException("缺少 resource_id 参数", code=ErrorCode.BAD_REQUEST, status=400)
+        try:
+            resource = Resource.objects.get(pk=resource_id)
+        except Resource.DoesNotExist:
+            raise ApiException("资源不存在", code=ErrorCode.NOT_FOUND, status=404)
+        QuestionResourceLink.objects.get_or_create(
+            question=question, resource=resource, option_key=option_key or "",
+        )
+        return Response({"ok": True, "linked_count": question.resources.count()})
 
     @extend_schema(responses={200: None})
-    def delete_resource(self, request, pk=None, rid=None):
-        """删除指定试题资源。"""
+    @action(detail=True, methods=["post"], url_path="unlink-resource")
+    def unlink_resource(self, request, pk=None):
+        """POST 取消关联（通过 through 表，可带 option_key 精确解除）。"""
         question = self.get_object()
-        try:
-            resource = question.resources.get(pk=rid)
-        except QuestionResource.DoesNotExist:
-            raise ApiException("资源不存在", code=ErrorCode.NOT_FOUND, status=404)
-        resource.delete()
-        return ApiResponse(None, message="资源删除成功")
+        resource_id = request.data.get("resource_id")
+        option_key = request.data.get("option_key", None)
+        if not resource_id:
+            raise ApiException("缺少 resource_id 参数", code=ErrorCode.BAD_REQUEST, status=400)
+        qs = QuestionResourceLink.objects.filter(question=question, resource_id=resource_id)
+        if option_key is not None:
+            qs = qs.filter(option_key=option_key)
+        qs.delete()
+        return Response({"ok": True, "linked_count": question.resources.count()})
+
+    @extend_schema(responses={200: None})
+    @action(detail=True, methods=["delete"], url_path=r"resources/(?P<rid>[^/.]+)")
+    def delete_resource(self, request, pk=None, rid=None):
+        """DELETE 解除所有 through 关联（兼容旧前端路径）。"""
+        question = self.get_object()
+        QuestionResourceLink.objects.filter(question=question, resource_id=rid).delete()
+        return Response({"ok": True})
+
+    # ========================================================================
+    # 上传新资源（自动创建 Resource 记录 + 通过 through 表关联）
+    # ========================================================================
+
+    @extend_schema(responses={201: ResourceSerializer})
+    @action(
+        detail=True, methods=["post"], url_path="upload-resource",
+        parser_classes=[MultiPartParser, FormParser],
+    )
+    def upload_resource(self, request, pk=None):
+        """POST 上传一个新资源文件并自动关联到本题（支持 option_key 指定挂载位置）。"""
+        question = self.get_object()
+        file_obj = request.FILES.get("file")
+        rtype = request.data.get("rtype", Resource.RTYPE_IMAGE)
+        option_key = request.data.get("option_key", "")
+        if not file_obj:
+            raise ApiException("请提供 file 字段", code=ErrorCode.BAD_REQUEST, status=400)
+
+        resource = Resource.objects.create(
+            file=file_obj,
+            rtype=rtype,
+            subject=getattr(question.course, "name", "") or "",
+            size=file_obj.size or 0,
+            uploaded_by=getattr(request.user, "username", "") or "",
+        )
+        # 自动入库 + 自动关联（through 表）
+        QuestionResourceLink.objects.create(
+            question=question, resource=resource, option_key=option_key or "",
+        )
+        return Response(ResourceSerializer(resource).data, status=201)
 
     @extend_schema(
         request=ReviewRequestSerializer,
@@ -273,8 +376,90 @@ RESOURCE_READ_ROLES = (User.ROLE_TEACHER, User.ROLE_QB_ADMIN, User.ROLE_PROVINCE
 RESOURCE_WRITE_ROLES = (User.ROLE_QB_ADMIN, User.ROLE_PROVINCE)
 
 
+class ResourceViewSet(BaseViewSet):
+    """资源库独立管理（M2M 共享资源，一条资源可关联多道题）。
+
+    前端契约：
+    - POST /resources/ 上传资源（multipart/form-data，file 必填，rtype/subject 可选）
+    - PATCH /resources/{id}/ 修改 rtype/subject 等字段
+    - GET 列表支持 rtype / subject / question 过滤
+    - 返回 question_ids（M2M 反向）和 linked_count（被多少题引用）
+    - 删除资源时同时解除所有 M2M 关联 + 删磁盘文件
+    """
+
+    queryset = (
+        Resource.objects.prefetch_related("questions")
+        .annotate(linked_count=Count("questions", distinct=True))
+        .order_by("-created_at", "-id")
+    )
+    serializer_class = ResourceSerializer
+    search_fields = ["filename", "subject"]
+    ordering_fields = ["created_at", "id", "linked_count"]
+    ordering = ["-created_at", "-id"]
+
+    def get_permissions(self):
+        if self.action in ("list", "retrieve"):
+            return [has_role(*RESOURCE_READ_ROLES)()]
+        return [has_role(*RESOURCE_WRITE_ROLES)()]
+
+    def get_queryset(self):
+        qs = super().get_queryset()
+        params = self.request.query_params
+        rtype = params.get("rtype")
+        subject = params.get("subject")
+        question = params.get("question")
+        if rtype:
+            qs = qs.filter(rtype=rtype)
+        if subject:
+            qs = qs.filter(subject=subject)
+        if question:
+            qs = qs.filter(questions__id=question)
+        return qs
+
+    def create(self, request, *args, **kwargs):
+        """上传资源（独立入库到资源库，subject 必填用于分类）。
+
+        前端契约：
+        - file 必填
+        - subject 必填：值为「音乐」或「美术」
+        - rtype 可选（image/audio/video/file）
+        """
+        file_obj = request.FILES.get("file")
+        subject = request.data.get("subject", "").strip()
+        if not file_obj:
+            raise ApiException("请提供 file 字段", code=ErrorCode.BAD_REQUEST, status=400)
+        if subject not in ("音乐", "美术"):
+            raise ApiException(
+                "subject 必须是「音乐」或「美术」",
+                code=ErrorCode.BAD_REQUEST, status=400,
+            )
+        rtype = request.data.get("rtype", Resource.RTYPE_IMAGE)
+        uploaded_by = getattr(request.user, "username", "") or ""
+
+        instance = Resource.objects.create(
+            file=file_obj,
+            rtype=rtype,
+            subject=subject,
+            uploaded_by=uploaded_by,
+        )
+        return Response(ResourceSerializer(instance).data, status=201)
+
+    def perform_destroy(self, instance):
+        """软删 DB 记录 + 删磁盘文件（M2M 关联自动级联解除）。"""
+        if instance.file:
+            try:
+                instance.file.delete(save=False)
+            except Exception:
+                pass
+        super().perform_destroy(instance)
+
+
+# ============================================================================
+# 旧版 QuestionResource（FK 方案，已废弃，保留兼容）
+# 新代码请用 Resource + M2M
+# ============================================================================
 class QuestionResourceViewSet(BaseViewSet):
-    """试题资源独立管理（音频/图片/视频）。"""
+    """【已废弃】旧版 FK 试题资源管理，保留兼容。"""
 
     queryset = QuestionResource.objects.all()
     serializer_class = QuestionResourceSerializer
@@ -296,6 +481,15 @@ class QuestionResourceViewSet(BaseViewSet):
         if rtype:
             qs = qs.filter(rtype=rtype)
         return qs
+
+    def perform_destroy(self, instance):
+        """软删 DB 记录 + 同时删除磁盘文件。"""
+        if instance.file:
+            try:
+                instance.file.delete(save=False)
+            except Exception:
+                pass
+        super().perform_destroy(instance)
 
 
 class QuestionTypeOptionsView(APIView):
