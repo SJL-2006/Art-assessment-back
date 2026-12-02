@@ -152,10 +152,15 @@ class QuestionViewSet(BaseViewSet):
         request=QuestionResourceSerializer,
         responses={201: QuestionResourceSerializer},
     )
-    @action(detail=True, methods=["post"], url_path="resources")
+    @action(detail=True, methods=["get", "post"], url_path="resources")
     def upload_resource(self, request, pk=None):
-        """上传试题资源（音频/图片/视频）。"""
+        """GET 列出试题资源；POST 上传试题资源（音频/图片/视频）。"""
         question = self.get_object()
+
+        if request.method == "GET":
+            qs = question.resources.filter(is_deleted=False).order_by("created_at")
+            return ApiResponse(QuestionResourceSerializer(qs, many=True).data)
+
         serializer = QuestionResourceSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         serializer.save(question=question)
@@ -164,12 +169,18 @@ class QuestionViewSet(BaseViewSet):
     @extend_schema(responses={200: None})
     @action(detail=True, methods=["delete"], url_path=r"resources/(?P<rid>[^/.]+)")
     def delete_resource(self, request, pk=None, rid=None):
-        """删除指定试题资源。"""
+        """删除指定试题资源（同时删除磁盘文件）。"""
         question = self.get_object()
         try:
             resource = question.resources.get(pk=rid)
         except QuestionResource.DoesNotExist:
             raise ApiException("资源不存在", code=ErrorCode.NOT_FOUND, status=404)
+        # 软删 DB 记录 + 删磁盘文件
+        if resource.file:
+            try:
+                resource.file.delete(save=False)
+            except Exception:
+                pass
         resource.delete()
         return ApiResponse(None, message="资源删除成功")
 
@@ -298,6 +309,15 @@ class QuestionResourceViewSet(BaseViewSet):
         if rtype:
             qs = qs.filter(rtype=rtype)
         return qs
+
+    def perform_destroy(self, instance):
+        """软删 DB 记录 + 同时删除磁盘文件。"""
+        if instance.file:
+            try:
+                instance.file.delete(save=False)
+            except Exception:
+                pass
+        super().perform_destroy(instance)
 
 
 class QuestionTypeOptionsView(APIView):
