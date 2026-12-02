@@ -29,6 +29,7 @@ from apps.classroom.serializers import (
     ClassTeacherSerializer,
     ImportStudentsSerializer,
     JoinClassSerializer,
+    PublishCourseSerializer,
 )
 from apps.common.exceptions import ApiException
 from apps.common.permissions import has_role
@@ -120,6 +121,12 @@ class ClassRoomViewSet(BaseViewSet):
         # 教师/学校都可
         if self.action in ("list", "create", "update", "partial_update", "destroy", "import_students"):
             return [has_role(User.ROLE_TEACHER, User.ROLE_SCHOOL)()]
+        # 发布/取消/查某班课程：看对象级权限在 action 内再校验
+        if self.action in ("courses", "unpublish_course"):
+            return [permissions.IsAuthenticated()]
+        # 我的班级课程
+        if self.action == "my_courses":
+            return [permissions.IsAuthenticated()]
         return [permissions.IsAuthenticated()]
 
     # -------------------- 数据隔离 --------------------
@@ -201,6 +208,7 @@ class ClassRoomViewSet(BaseViewSet):
         return ClassStudent.objects.filter(
             klass=klass, student=user, status=APPROVED, is_deleted=False,
         ).exists()
+
     def _ensure_membership(self, klass, student):
         """取或恢复班级-学生关系：已软删除/曾被拒绝的行重置为待审核，避免命中 unique_together。"""
         cs = ClassStudent.objects.filter(klass=klass, student=student).first()
@@ -699,7 +707,10 @@ class ClassRoomViewSet(BaseViewSet):
         link = ClassCourse.objects.filter(class_room=klass, course=course).first()
         if link:
             if not link.is_deleted:
-                raise ApiException("该课程已发布", code=400, status=400)
+                # 幂等：已发布过，直接返回已有对象 200
+                return ApiResponse(
+                    ClassCourseSerializer(link).data, message="已发布（幂等返回）",
+                )
             # 取消发布后重新发布：复用原记录，发布时间按本次发布刷新
             link.is_deleted = False
             link.deleted_at = None

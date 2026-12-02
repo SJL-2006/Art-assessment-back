@@ -2,6 +2,15 @@
 from rest_framework import serializers
 
 from apps.classroom.models import ClassCourse, ClassRoom, ClassStudent, ClassTeacher
+from apps.questionbank.models import Course as QBCourse
+
+
+class PublishCourseSerializer(serializers.Serializer):
+    """发布课程到班级。"""
+    course = serializers.PrimaryKeyRelatedField(
+        queryset=QBCourse.objects.filter(is_deleted=False),
+        help_text="题库课程 ID",
+    )
 
 
 class ClassRoomSerializer(serializers.ModelSerializer):
