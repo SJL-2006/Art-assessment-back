@@ -12,9 +12,14 @@ class CourseSerializer(serializers.ModelSerializer):
 
 
 class ChapterSerializer(serializers.ModelSerializer):
+    children_count = serializers.SerializerMethodField(help_text="直接子小节数量")
+
     class Meta:
         model = Chapter
         fields = "__all__"
+
+    def get_children_count(self, obj) -> int:
+        return obj.children.filter(is_deleted=False).count()
 
 
 class QuestionResourceSerializer(serializers.ModelSerializer):
