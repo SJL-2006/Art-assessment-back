@@ -107,6 +107,7 @@ class Question(BaseModel):
     )
     resources = models.ManyToManyField(
         "Resource", related_name="questions", blank=True, verbose_name="关联资源",
+        through="QuestionResourceLink", through_fields=("question", "resource"),
     )
 
     class Meta:
@@ -206,6 +207,38 @@ class Resource(BaseModel):
             except (OSError, IOError):
                 pass
         super().save(*args, **kwargs)
+
+
+class QuestionResourceLink(BaseModel):
+    """试题 ↔ 资源 M2M 中间表（支持挂载到题干或某个选项）。
+
+    - question_id + resource_id + option_key 唯一
+    - option_key 为空表示整题级别的资源；A/B/C/D 表示挂在对应选项上
+    - 任何一端软删自动级联解除关联
+    """
+
+    question = models.ForeignKey(
+        Question, on_delete=models.CASCADE, related_name="resource_links", verbose_name="试题",
+    )
+    resource = models.ForeignKey(
+        Resource, on_delete=models.CASCADE, related_name="question_links", verbose_name="资源",
+    )
+    option_key = models.CharField(
+        "挂载位置", max_length=8, blank=True, default="",
+        help_text="空=题干；A/B/C/D=对应选项",
+    )
+
+    class Meta:
+        db_table = "qb_question_resource_link"
+        unique_together = [("question", "resource", "option_key")]
+        verbose_name = "试题资源关联"
+        verbose_name_plural = "试题资源关联"
+
+    def __str__(self):
+        parts = [f"Q#{self.question_id}", f"R#{self.resource_id}"]
+        if self.option_key:
+            parts.append(self.option_key)
+        return "/".join(parts)
 
 
 class QuestionReview(BaseModel):
