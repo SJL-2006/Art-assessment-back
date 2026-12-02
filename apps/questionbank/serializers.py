@@ -1,3 +1,5 @@
+import os
+
 from rest_framework import serializers
 
 from apps.questionbank.models import Chapter, Course, Question, QuestionResource, QuestionReview
@@ -20,11 +22,26 @@ class QuestionResourceSerializer(serializers.ModelSerializer):
 
     嵌套路由（questions/{pk}/resources/）创建时由 save(question=question) 注入；
     独立路由（resources/）创建时从请求体读取 question。
+
+    前端契约：额外返回 filename（原始文件名），file 返回可访问的 URL。
     """
+
+    filename = serializers.SerializerMethodField()
+    file = serializers.SerializerMethodField()
 
     class Meta:
         model = QuestionResource
         fields = "__all__"
+
+    def get_filename(self, obj) -> str:
+        if obj.file:
+            return os.path.basename(obj.file.name)
+        return ""
+
+    def get_file(self, obj) -> str:
+        if not obj.file:
+            return ""
+        return obj.file.url
 
 
 class QuestionSerializer(serializers.ModelSerializer):

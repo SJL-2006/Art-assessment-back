@@ -82,11 +82,12 @@ class QuestionViewSet(BaseViewSet):
     # 选择具体学科（subject 筛选）后同样按编号从小到大。
     queryset = (
         Question.objects.select_related("course", "chapter")
-        .order_by("id")
+        .order_by("-created_at")
     )
     serializer_class = QuestionSerializer
     search_fields = ["stem"]
-    ordering_fields = ["id", "difficulty", "score"]
+    ordering_fields = ["id", "created_at", "updated_at", "difficulty", "score"]
+    ordering = ["-created_at"]
 
     def get_permissions(self):
         if self.action in ("review_question", "list_reviews"):
@@ -161,6 +162,7 @@ class QuestionViewSet(BaseViewSet):
         return ApiResponse(serializer.data, message="资源上传成功", status=201)
 
     @extend_schema(responses={200: None})
+    @action(detail=True, methods=["delete"], url_path=r"resources/(?P<rid>[^/.]+)")
     def delete_resource(self, request, pk=None, rid=None):
         """删除指定试题资源。"""
         question = self.get_object()
