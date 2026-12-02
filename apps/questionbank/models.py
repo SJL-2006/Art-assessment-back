@@ -23,6 +23,15 @@ class Course(BaseModel):
 
 class Chapter(BaseModel):
     """章节（可多级）。"""
+    STATUS_NOT_STARTED = "未开始"
+    STATUS_EDITING = "编辑中"
+    STATUS_PUBLISHED = "已发布"
+    STATUS_CHOICES = [
+        (STATUS_NOT_STARTED, "未开始"),
+        (STATUS_EDITING, "编辑中"),
+        (STATUS_PUBLISHED, "已发布"),
+    ]
+
     course = models.ForeignKey(
         Course, on_delete=models.CASCADE, related_name="chapters", verbose_name="所属课程",
     )
@@ -32,6 +41,9 @@ class Chapter(BaseModel):
         related_name="children", verbose_name="上级章节",
     )
     sort = models.IntegerField("排序", default=0)
+    status = models.CharField(
+        "状态", max_length=10, choices=STATUS_CHOICES, default=STATUS_NOT_STARTED,
+    )
 
     class Meta:
         db_table = "qb_chapter"
@@ -116,7 +128,9 @@ class QuestionResource(BaseModel):
     ]
 
     question = models.ForeignKey(
-        Question, on_delete=models.CASCADE, related_name="resources", verbose_name="所属试题",
+        Question, on_delete=models.CASCADE, related_name="resources",
+        null=True, blank=True, verbose_name="所属试题",
+        help_text="允许为空，表示资源库中的独立资源（尚未挂载到任何试题）",
     )
     rtype = models.CharField("资源类型", max_length=16, choices=TYPE_CHOICES)
     file = models.FileField("文件", upload_to="question/%Y/%m/")

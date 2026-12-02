@@ -1,5 +1,6 @@
 """题库：课程、章节、试题及其嵌套资源与审核接口。"""
 from django.db.models import Case, Count, IntegerField, Q, Value, When
+from django.utils import timezone
 from drf_spectacular.utils import extend_schema
 from rest_framework.decorators import action
 from rest_framework.views import APIView
@@ -61,7 +62,8 @@ class ChapterViewSet(BaseViewSet):
     queryset = Chapter.objects.all()
     serializer_class = ChapterSerializer
     search_fields = ["name"]
-    ordering_fields = ["id", "sort"]
+    ordering_fields = ["sort", "id"]
+    ordering = ["sort", "id"]
 
     def get_permissions(self):
         if self.action in ("list", "retrieve"):
@@ -70,10 +72,27 @@ class ChapterViewSet(BaseViewSet):
 
     def get_queryset(self):
         qs = super().get_queryset()
-        course = self.request.query_params.get("course")
+        params = self.request.query_params
+        course = params.get("course")
+        parent = params.get("parent")
+        status = params.get("status")
         if course:
             qs = qs.filter(course_id=course)
+        if parent is not None:
+            if parent == "" or parent == "null":
+                qs = qs.filter(parent__isnull=True)
+            else:
+                qs = qs.filter(parent_id=parent)
+        if status:
+            qs = qs.filter(status=status)
         return qs
+
+    def perform_destroy(self, instance):
+        """删除章节时同时删除下属小节（软删）。"""
+        Chapter.objects.filter(parent=instance).update(
+            is_deleted=True, deleted_at=timezone.now(),
+        )
+        super().perform_destroy(instance)
 
 
 class QuestionViewSet(BaseViewSet):
