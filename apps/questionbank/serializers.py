@@ -32,8 +32,8 @@ class ResourceSerializer(serializers.ModelSerializer):
     """
 
     file = serializers.SerializerMethodField()
-    question_ids = serializers.ListField(child=serializers.IntegerField(), read_only=True)
-    linked_count = serializers.IntegerField(read_only=True)
+    question_ids = serializers.SerializerMethodField()
+    linked_count = serializers.IntegerField(read_only=True, default=0)
 
     class Meta:
         model = Resource
@@ -47,6 +47,11 @@ class ResourceSerializer(serializers.ModelSerializer):
         if not obj.file:
             return ""
         return obj.file.url
+
+    def get_question_ids(self, obj) -> list:
+        return list(
+            obj.questions.filter(is_deleted=False).values_list("id", flat=True)
+        )
 
 
 class QuestionResourceSerializer(serializers.ModelSerializer):
