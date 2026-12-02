@@ -1,4 +1,6 @@
 """题库：课程、章节、试题、试题资源、试题审核。"""
+import os
+
 from django.db import models
 
 from apps.common.models import BaseModel
@@ -118,6 +120,10 @@ class QuestionResource(BaseModel):
     )
     rtype = models.CharField("资源类型", max_length=16, choices=TYPE_CHOICES)
     file = models.FileField("文件", upload_to="question/%Y/%m/")
+    filename = models.CharField(
+        "原始文件名", max_length=255, blank=True, default="",
+        help_text="上传时自动从 file.name 推断",
+    )
     option_key = models.CharField(
         "对应选项", max_length=8, blank=True, default="",
         help_text="为空表示整题资源；A/B/C/D 表示挂在该选项上",
@@ -127,6 +133,12 @@ class QuestionResource(BaseModel):
         db_table = "qb_question_resource"
         verbose_name = "试题资源"
         verbose_name_plural = "试题资源"
+
+    def save(self, *args, **kwargs):
+        """自动填充 filename（首次保存时从 file.name 推断）。"""
+        if self.file and not self.filename:
+            self.filename = os.path.basename(self.file.name)
+        super().save(*args, **kwargs)
 
 
 class QuestionReview(BaseModel):

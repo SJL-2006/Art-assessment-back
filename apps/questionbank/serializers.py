@@ -23,17 +23,22 @@ class QuestionResourceSerializer(serializers.ModelSerializer):
     嵌套路由（questions/{pk}/resources/）创建时由 save(question=question) 注入；
     独立路由（resources/）创建时从请求体读取 question。
 
-    前端契约：额外返回 filename（原始文件名），file 返回可访问的 URL。
+    前端契约：返回 filename（原始文件名）、file（可访问 URL）、size（人性化大小）。
     """
 
     filename = serializers.SerializerMethodField()
     file = serializers.SerializerMethodField()
+    size = serializers.SerializerMethodField()
 
     class Meta:
         model = QuestionResource
         fields = "__all__"
 
     def get_filename(self, obj) -> str:
+        # 优先用数据库存的 filename 列（已在模型 save 时自动填充）
+        if getattr(obj, "filename", None):
+            return obj.filename
+        # 老数据兼容：从文件路径推断
         if obj.file:
             return os.path.basename(obj.file.name)
         return ""
@@ -42,6 +47,22 @@ class QuestionResourceSerializer(serializers.ModelSerializer):
         if not obj.file:
             return ""
         return obj.file.url
+
+    def get_size(self, obj) -> str:
+        """人性化文件大小：1.2 MB / 512 B。"""
+        if not obj.file:
+            return ""
+        try:
+            s = obj.file.size
+        except (OSError, IOError):
+            return ""
+        for unit in ["B", "KB", "MB", "GB"]:
+            if s < 1024:
+                if unit == "B":
+                    return f"{s} B"
+                return f"{s:.1f} {unit}"
+            s /= 1024
+        return f"{s:.1f} TB"
 
 
 class QuestionSerializer(serializers.ModelSerializer):
