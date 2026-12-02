@@ -2,7 +2,7 @@ import os
 
 from rest_framework import serializers
 
-from apps.questionbank.models import Chapter, Course, Question, QuestionResource, QuestionReview
+from apps.questionbank.models import Chapter, Course, Question, QuestionResource, QuestionReview, Resource
 
 
 class CourseSerializer(serializers.ModelSerializer):
@@ -20,6 +20,33 @@ class ChapterSerializer(serializers.ModelSerializer):
 
     def get_children_count(self, obj) -> int:
         return obj.children.filter(is_deleted=False).count()
+
+
+class ResourceSerializer(serializers.ModelSerializer):
+    """资源库资源（M2M 关联试题，一条资源可被多道题共享）。
+
+    前端契约：
+    - file 返回可访问 URL（完整路径）
+    - question_ids 返回关联的试题 ID 列表（M2M 反向）
+    - linked_count 返回被多少道题引用
+    """
+
+    file = serializers.SerializerMethodField()
+    question_ids = serializers.ListField(child=serializers.IntegerField(), read_only=True)
+    linked_count = serializers.IntegerField(read_only=True)
+
+    class Meta:
+        model = Resource
+        fields = [
+            "id", "file", "filename", "rtype", "subject",
+            "size", "uploaded_by", "created_at", "updated_at",
+            "question_ids", "linked_count",
+        ]
+
+    def get_file(self, obj) -> str:
+        if not obj.file:
+            return ""
+        return obj.file.url
 
 
 class QuestionResourceSerializer(serializers.ModelSerializer):
@@ -71,7 +98,8 @@ class QuestionResourceSerializer(serializers.ModelSerializer):
 
 
 class QuestionSerializer(serializers.ModelSerializer):
-    resources = QuestionResourceSerializer(many=True, read_only=True)
+    # M2M 关联资源（新方案，多题共享资源库）
+    resources = ResourceSerializer(many=True, read_only=True)
     course_name = serializers.CharField(source="course.name", read_only=True)
     chapter_name = serializers.CharField(source="chapter.name", read_only=True)
     creator_name = serializers.SerializerMethodField()
